@@ -1,0 +1,104 @@
+import os
+import json
+from datetime import datetime, timedelta
+import firebase_admin
+from firebase_admin import credentials, firestore
+from flask import Flask, jsonify, redirect, render_template, request, url_for
+
+app = Flask(__name__)
+
+# 1. Menghubungkan Python ke Firebase (bisa lewat Render atau file lokal)
+firebase_env = os.environ.get("FIREBASE_KEY_JSON")
+if firebase_env:
+    cred_dict = json.loads(firebase_env)
+    cred = credentials.Certificate(cred_dict)
+else:
+    cred = credentials.Certificate("firebase-key.json")
+
+firebase_admin.initialize_app(cred)
+db = firestore.client()
+koleksi_materi = db.collection("materi_kuliah")
+
+
+def hitung_prioritas(status: str, kepentingan: str) -> tuple[int, str]:
+    if status.lower() == "belum" and kepentingan.lower() == "penting":
+        return (1, "Prioritas Tinggi")
+    elif status.lower() == "belum" and kepentingan.lower() == "biasa":
+        return (2, "Prioritas Sedang")
+    return (3, "Prioritas Rendah")
+
+
+# Halaman Utama (Menampilkan Daftar Materi)
+@app.route("/")
+def index():
+    docs = koleksi_materi.stream()
+    daftar_materi = []
+
+    for doc in docs:
+        item = doc.to_dict()
+        item["id"] = doc.id  # Menyimpan ID unik dari Firebase
+        skor, label = hitung_prioritas(
+            item.get("status", "Belum"), item.get("kepentingan", "Biasa")
+        )
+        item["skor_prioritas"] = skor
+        item["prioritas"] = label
+        daftar_materi.append(item)
+
+    # Urutkan otomatis berdasarkan prioritas tertinggi
+    daftar_materi.sort(key=lambda x: x["skor_prioritas"])
+    return render_template("index.html", materi=daftar_materi)
+
+
+# Fitur Tambah Materi ke Firebase
+@app.route("/tambah", methods=["POST"])
+def tambah():
+    mata_kuliah = request.form.get("mata_kuliah")
+    ruang = request.form.get("ruang") or "Belum diisi"
+    topik = request.form.get("topik")
+    waktu_kuliah = request.form.get("waktu_kuliah")  # Format: YYYY-MM-DDTHH:MM
+    pengingat_menit = int(request.form.get("pengingat_menit", 30))
+    status = request.form.get("status")
+    kepentingan = request.form.get("kepentingan")
+
+    # Hitung waktu notifikasi
+    dt_kuliah = datetime.fromisoformat(waktu_kuliah)
+    dt_notif = dt_kuliah - timedelta(minutes=pengingat_menit)
+
+    data = {
+        "mata_kuliah": mata_kuliah,
+        "ruang": ruang,
+        "topik": topik,
+        "waktu_kuliah": waktu_kuliah,
+        "waktu_tampil": dt_kuliah.strftime("%d-%m-%Y %H:%M"),
+        "waktu_notifikasi": dt_notif.isoformat(),
+        "pengingat_menit": pengingat_menit,
+        "status": status,
+        "kepentingan": kepentingan,
+    }
+
+    # Simpan langsung ke Firebase Firestore
+    koleksi_materi.add(data)
+    return redirect(url_for("index"))
+
+
+# Fitur Ubah Status (Sudah / Belum Dipelajari)
+@app.route("/selesai/<doc_id>")
+def selesai(doc_id):
+    doc_ref = koleksi_materi.document(doc_id)
+    doc = doc_ref.get()
+    if doc.exists:
+        status_saat_ini = doc.to_dict().get("status", "Belum")
+        status_baru = "Ya" if status_saat_ini == "Belum" else "Belum"
+        doc_ref.update({"status": status_baru})
+    return redirect(url_for("index"))
+
+
+# Fitur Hapus Materi dari Firebase
+@app.route("/hapus/<doc_id>")
+def hapus(doc_id):
+    koleksi_materi.document(doc_id).delete()
+    return redirect(url_for("index"))
+
+
+if __name__ == "__main__":
+    app.run(debug=True, host="0.0.0.0", port=5000)
