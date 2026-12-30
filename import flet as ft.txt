@@ -1,0 +1,307 @@
+import flet as ft
+import requests
+from datetime import datetime, timedelta
+
+# =====================================================================
+PROJECT_ID = "project-rikha"
+# =====================================================================
+
+BASE_URL = f"https://firestore.googleapis.com/v1/projects/{PROJECT_ID}/databases/(default)/documents/materi_kuliah"
+
+
+def hitung_prioritas(status: str, kepentingan: str):
+    if status.lower() == "belum" and kepentingan.lower() == "penting":
+        return (1, "Prioritas Tinggi", ft.Colors.RED_700)
+    elif status.lower() == "belum" and kepentingan.lower() == "biasa":
+        return (2, "Prioritas Sedang", ft.Colors.ORANGE_700)
+    return (3, "Prioritas Rendah", ft.Colors.GREEN_700)
+
+
+def main(page: ft.Page):
+    page.title = "HaiKuliah"
+    page.theme_mode = ft.ThemeMode.LIGHT
+    page.bgcolor = "#F4F6F9"
+    page.padding = 16
+    page.scroll = ft.ScrollMode.AUTO
+
+    # --- FUNGSI API FIRESTORE ---
+    def ambil_semua_materi():
+        try:
+            res = requests.get(BASE_URL, timeout=10)
+            if res.status_code != 200:
+                return []
+            data_json = res.json()
+            docs = data_json.get("documents", [])
+            hasil = []
+            for d in docs:
+                doc_id = d["name"].split("/")[-1]
+                f = d.get("fields", {})
+                item = {
+                    "id": doc_id,
+                    "mata_kuliah": f.get("mata_kuliah", {}).get("stringValue", "-"),
+                    "ruang": f.get("ruang", {}).get("stringValue", "-"),
+                    "topik": f.get("topik", {}).get("stringValue", "-"),
+                    "waktu_kuliah": f.get("waktu_kuliah", {}).get("stringValue", ""),
+                    "waktu_tampil": f.get("waktu_tampil", {}).get("stringValue", "-"),
+                    "pengingat_menit": int(f.get("pengingat_menit", {}).get("integerValue", 30)),
+                    "status": f.get("status", {}).get("stringValue", "Belum"),
+                    "kepentingan": f.get("kepentingan", {}).get("stringValue", "Biasa"),
+                }
+                skor, label, warna = hitung_prioritas(item["status"], item["kepentingan"])
+                item["skor"] = skor
+                item["prioritas"] = label
+                item["warna"] = warna
+                hasil.append(item)
+            hasil.sort(key=lambda x: x["skor"])
+            return hasil
+        except Exception as e:
+            print("Error fetch:", e)
+            return []
+
+    def simpan_ke_firestore(data_dict):
+        payload = {
+            "fields": {
+                "mata_kuliah": {"stringValue": data_dict["mata_kuliah"]},
+                "ruang": {"stringValue": data_dict["ruang"]},
+                "topik": {"stringValue": data_dict["topik"]},
+                "waktu_kuliah": {"stringValue": data_dict["waktu_kuliah"]},
+                "waktu_tampil": {"stringValue": data_dict["waktu_tampil"]},
+                "waktu_notifikasi": {"stringValue": data_dict["waktu_notifikasi"]},
+                "pengingat_menit": {"integerValue": str(data_dict["pengingat_menit"])},
+                "status": {"stringValue": data_dict["status"]},
+                "kepentingan": {"stringValue": data_dict["kepentingan"]},
+            }
+        }
+        requests.post(BASE_URL, json=payload, timeout=10)
+
+    def ubah_status_firestore(doc_id, status_lama):
+        status_baru = "Ya" if status_lama == "Belum" else "Belum"
+        url_doc = f"{BASE_URL}/{doc_id}?updateMask.fieldPaths=status"
+        payload = {"fields": {"status": {"stringValue": status_baru}}}
+        requests.patch(url_doc, json=payload, timeout=10)
+
+    def hapus_firestore(doc_id):
+        requests.delete(f"{BASE_URL}/{doc_id}", timeout=10)
+
+    # --- KOMPONEN UI ---
+    list_container = ft.Column(spacing=12)
+    loading_ring = ft.ProgressRing(visible=False)
+
+    def muat_ulang_tampilan(e=None):
+        loading_ring.visible = True
+        page.update()
+        list_container.controls.clear()
+
+        daftar = ambil_semua_materi()
+        if not daftar:
+            list_container.controls.append(
+                ft.Container(
+                    content=ft.Text("Belum ada jadwal materi kuliah.", color=ft.Colors.GREY_600),
+                    padding=20,
+                    alignment=ft.alignment.center,
+                )
+            )
+        else:
+            for item in daftar:
+                is_selesai = item["status"].lower() == "ya"
+
+                def buat_handler_selesai(d_id, st):
+                    def handler(ev):
+                        ubah_status_firestore(d_id, st)
+                        muat_ulang_tampilan()
+                    return handler
+
+                def buat_handler_hapus(d_id):
+                    def handler(ev):
+                        hapus_firestore(d_id)
+                        muat_ulang_tampilan()
+                    return handler
+
+                kartu = ft.Container(
+                    bgcolor=ft.Colors.WHITE,
+                    border_radius=12,
+                    padding=15,
+                    border=ft.border.only(left=ft.BorderSide(5, item["warna"])),
+                    shadow=ft.BoxShadow(blur_radius=6, color=ft.Colors.BLACK12),
+                    content=ft.Column(
+                        spacing=6,
+                        controls=[
+                            ft.Row(
+                                alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
+                                controls=[
+                                    ft.Container(
+                                        bgcolor=item["warna"],
+                                        padding=ft.padding.symmetric(horizontal=8, vertical=3),
+                                        border_radius=6,
+                                        content=ft.Text(
+                                            item["prioritas"],
+                                            color=ft.Colors.WHITE,
+                                            size=11,
+                                            weight=ft.FontWeight.BOLD,
+                                        ),
+                                    ),
+                                    ft.Text(
+                                        f"Status: {'Selesai' if is_selesai else 'Belum'}",
+                                        size=12,
+                                        color=ft.Colors.GREEN_700 if is_selesai else ft.Colors.RED_600,
+                                        weight=ft.FontWeight.W_600,
+                                    ),
+                                ],
+                            ),
+                            ft.Text(
+                                item["mata_kuliah"],
+                                size=17,
+                                weight=ft.FontWeight.BOLD,
+                                color="#1E293B",
+                            ),
+                            ft.Text(f"Topik: {item['topik']}", size=14, color="#334155"),
+                            ft.Text(
+                                f"🕒 {item['waktu_tampil']}  |  📍 {item['ruang']}",
+                                size=12,
+                                color=ft.Colors.GREY_700,
+                            ),
+                            ft.Divider(height=8),
+                            ft.Row(
+                                alignment=ft.MainAxisAlignment.END,
+                                controls=[
+                                    ft.OutlinedButton(
+                                        "Batal Selesai" if is_selesai else "Tandai Selesai",
+                                        icon=ft.Icons.CHECK_CIRCLE_OUTLINE,
+                                        on_click=buat_handler_selesai(item["id"], item["status"]),
+                                    ),
+                                    ft.IconButton(
+                                        icon=ft.Icons.DELETE_OUTLINE,
+                                        icon_color=ft.Colors.RED_600,
+                                        tooltip="Hapus",
+                                        on_click=buat_handler_hapus(item["id"]),
+                                    ),
+                                ],
+                            ),
+                        ],
+                    ),
+                )
+                list_container.controls.append(kartu)
+
+        loading_ring.visible = False
+        page.update()
+
+    # --- DIALOG TAMBAH MATERI ---
+    input_matkul = ft.TextField(label="Mata Kuliah", hint_text="Contoh: Algoritma")
+    input_ruang = ft.TextField(label="Ruang / Gedung", hint_text="Contoh: R.302")
+    input_topik = ft.TextField(label="Topik Materi", hint_text="Contoh: Struktur Tree")
+    input_tanggal = ft.TextField(
+        label="Tanggal (YYYY-MM-DD)",
+        value=datetime.now().strftime("%Y-%m-%d"),
+    )
+    input_jam = ft.TextField(
+        label="Jam (HH:MM)",
+        value="08:00",
+    )
+    input_pengingat = ft.Dropdown(
+        label="Pengingat Sebelum Kuliah",
+        value="30",
+        options=[
+            ft.dropdown.Option("15", "15 Menit Sebelumnya"),
+            ft.dropdown.Option("30", "30 Menit Sebelumnya"),
+            ft.dropdown.Option("60", "1 Jam Sebelumnya"),
+        ],
+    )
+    input_kepentingan = ft.Dropdown(
+        label="Tingkat Kepentingan",
+        value="Penting",
+        options=[
+            ft.dropdown.Option("Penting", "Penting"),
+            ft.dropdown.Option("Biasa", "Biasa"),
+        ],
+    )
+
+    def tutup_dialog(e=None):
+        dialog_tambah.open = False
+        page.update()
+
+    def proses_simpan(e):
+        if not input_matkul.value or not input_topik.value:
+            return
+        try:
+            waktu_str = f"{input_tanggal.value.strip()}T{input_jam.value.strip()}:00"
+            dt_kuliah = datetime.fromisoformat(waktu_str)
+            menit = int(input_pengingat.value)
+            dt_notif = dt_kuliah - timedelta(minutes=menit)
+
+            data_baru = {
+                "mata_kuliah": input_matkul.value.strip(),
+                "ruang": input_ruang.value.strip() or "Belum diisi",
+                "topik": input_topik.value.strip(),
+                "waktu_kuliah": waktu_str,
+                "waktu_tampil": dt_kuliah.strftime("%d-%m-%Y %H:%M"),
+                "waktu_notifikasi": dt_notif.isoformat(),
+                "pengingat_menit": menit,
+                "status": "Belum",
+                "kepentingan": input_kepentingan.value,
+            }
+            tutup_dialog()
+            simpan_ke_firestore(data_baru)
+            input_matkul.value = ""
+            input_ruang.value = ""
+            input_topik.value = ""
+            muat_ulang_tampilan()
+        except ValueError:
+            input_tanggal.error_text = "Format harus YYYY-MM-DD & HH:MM"
+            page.update()
+
+    dialog_tambah = ft.AlertDialog(
+        modal=True,
+        title=ft.Text("Tambah Jadwal Kuliah"),
+        content=ft.Column(
+            tight=True,
+            scroll=ft.ScrollMode.AUTO,
+            controls=[
+                input_matkul,
+                input_ruang,
+                input_topik,
+                input_tanggal,
+                input_jam,
+                input_pengingat,
+                input_kepentingan,
+            ],
+        ),
+        actions=[
+            ft.TextButton("Batal", on_click=tutup_dialog),
+            ft.ElevatedButton("Simpan", on_click=proses_simpan),
+        ],
+    )
+
+    def buka_dialog_tambah(e):
+        page.overlay.append(dialog_tambah)
+        dialog_tambah.open = True
+        page.update()
+
+    # --- HEADER & FLOATING BUTTON ---
+    page.appbar = ft.AppBar(
+        title=ft.Text("HaiKuliah", weight=ft.FontWeight.BOLD, color=ft.Colors.WHITE),
+        bgcolor="#2563EB",
+        actions=[
+            ft.IconButton(
+                icon=ft.Icons.REFRESH,
+                icon_color=ft.Colors.WHITE,
+                tooltip="Muat Ulang",
+                on_click=muat_ulang_tampilan,
+            )
+        ],
+    )
+
+    page.floating_action_button = ft.FloatingActionButton(
+        icon=ft.Icons.ADD,
+        bgcolor="#2563EB",
+        on_click=buka_dialog_tambah,
+    )
+
+    page.add(
+        ft.Row([loading_ring], alignment=ft.MainAxisAlignment.CENTER),
+        list_container,
+    )
+
+    muat_ulang_tampilan()
+
+
+ft.app(target=main)
